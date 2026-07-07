@@ -5,6 +5,7 @@ import os
 import uuid
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field, ConfigDict
+import aiohttp
 
 from src.logger import logger
 from src.model import model_manager
@@ -401,6 +402,35 @@ class DeepResearcherTool(Tool):
             
             search_tasks.append(web_search_task())
         
+        # Add You.com Research API as an additional search source if API key is set
+        youcom_api_key = os.getenv("YDC_API_KEY")
+        if youcom_api_key:
+            async def youcom_research_task():
+                try:
+                    summary = await self._youcom_research(task)
+                    if summary:
+                        return {
+                            "source": "youcom_research",
+                            "summary": summary,
+                            "success": True
+                        }
+                    else:
+                        return {
+                            "source": "youcom_research",
+                            "summary": None,
+                            "success": False,
+                            "error": "Empty response from You.com Research API"
+                        }
+                except Exception as e:
+                    logger.warning(f"You.com Research API failed: {e}")
+                    return {
+                        "source": "youcom_research",
+                        "summary": None,
+                        "success": False,
+                        "error": str(e)
+                    }
+            search_tasks.append(youcom_research_task())
+        
         # Execute all searches in parallel
         results = await asyncio.gather(*search_tasks, return_exceptions=True)
         
@@ -444,6 +474,61 @@ class DeepResearcherTool(Tool):
             return response.message.strip()
         else:
             raise ValueError(f"LLM {model_name} returned empty response")
+
+    async def _youcom_research(self, task: str) -> str:
+        """Use the You.com Research API to get a synthesized, cited answer.
+
+        Calls POST https://api.you.com/v1/research with the research task
+        as input. Returns a markdown answer with inline citations and a
+        sources list. Requires YDC_API_KEY environment variable.
+        """
+        api_key = os.getenv("YDC_API_KEY")
+        if not api_key:
+            raise ValueError("YDC_API_KEY environment variable is required")
+
+        headers = {
+            "X-API-Key": api_key,
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "input": task,
+            "research_effort": "standard",
+        }
+
+        logger.info("| Using You.com Research API to research the web.")
+
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                "https://api.you.com/v1/research",
+                headers=headers,
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=120),
+            ) as response:
+                if not response.ok:
+                    error_text = await response.text()
+                    raise Exception(
+                        f"You.com Research API HTTP error {response.status}: {error_text}"
+                    )
+                data = await response.json()
+
+        output = data.get("output", {})
+        content = output.get("content", "").strip()
+        sources = output.get("sources", [])
+
+        if not content:
+            raise ValueError("You.com Research API returned empty content")
+
+        # Append sources as a reference list for readability
+        if sources:
+            content += "\n\n## Sources:\n"
+            for i, src in enumerate(sources, 1):
+                url = src.get("url", "")
+                title = src.get("title", "") or url
+                content += f"{i}. [{title}]({url})\n"
+
+        logger.info(f"| You.com Research API response: {content[:200]}...")
+
+        return content
 
     def _merge_search_results(self, search_results: List[Dict[str, Any]]) -> str:
         """Merge multiple search results into a single comprehensive summary."""
